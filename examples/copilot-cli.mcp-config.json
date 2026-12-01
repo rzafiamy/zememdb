@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "zememdb": {
+      "type": "local",
+      "command": "python3",
+      "args": ["/CHEMIN/VERS/zememdb/zememdb.py"],
+      "tools": ["*"]
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zememdb": {
+      "command": "C:\\CHEMIN\\VERS\\zememdb\\rj_zememdb.bat",
+      "args": []
+    }
+  }
+}

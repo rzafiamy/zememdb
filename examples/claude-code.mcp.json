@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zememdb": {
+      "command": "python3",
+      "args": ["/CHEMIN/VERS/zememdb/zememdb.py"]
+    }
+  }
+}
