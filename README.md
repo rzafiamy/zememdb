@@ -84,7 +84,7 @@ MCP qui le démarrent.
 chmod +x rj_zememdb.sh                  # une fois
 ./rj_zememdb.sh --version               # vérifie que Python est trouvé
 ./rj_zememdb.sh                         # serveur MCP stdio
-./rj_zememdb.sh search "nginx port"     # ligne de commande
+./rj_zememdb.sh search "can buffer rx"   # ligne de commande
 ./rj_zememdb.sh --dir ~/notes/memoire list
 ```
 
@@ -95,7 +95,7 @@ Le script cherche `python3` (sinon `python`), force l'UTF-8 et relaie tous les a
 ```bat
 rj_zememdb.bat --version
 rj_zememdb.bat
-rj_zememdb.bat search "nginx port"
+rj_zememdb.bat search "can buffer rx"
 rj_zememdb.bat --dir D:\notes\memoire list
 ```
 
@@ -195,14 +195,14 @@ Pour une mémoire **par projet** plutôt que globale, donne aux deux clients le 
 ## Ligne de commande
 
 ```bash
-python3 zememdb.py remember "# Port de dev\nNginx écoute sur 8080." --tags nginx,web
-python3 zememdb.py search "nginx port serveur web"
-python3 zememdb.py search "" --tags nginx
-python3 zememdb.py recall --id port-de-dev
-python3 zememdb.py recall --query "nginx port" -k 2
+python3 zememdb.py remember "# Buffer RX du driver CAN\nCAN_RX_QUEUE_LEN = 32 dans can_drv.h." --tags can,driver
+python3 zememdb.py search "can buffer tampon rx reception queue"
+python3 zememdb.py search "" --tags can
+python3 zememdb.py recall --id buffer-rx-du-driver-can
+python3 zememdb.py recall --query "can buffer" -k 2
 python3 zememdb.py list --sort hits --limit 20
-python3 zememdb.py update port-de-dev --content "En prod : 443." --append --add-tags prod
-python3 zememdb.py forget port-de-dev
+python3 zememdb.py update buffer-rx-du-driver-can --content "Passé à 64 sur la carte rev C." --append --add-tags stm32
+python3 zememdb.py forget buffer-rx-du-driver-can
 python3 zememdb.py index
 ```
 
@@ -215,22 +215,23 @@ Code de sortie `0` si tout va bien, `1` en cas d'erreur (message sur stderr).
 
 ```
 ~/.zememdb/
-├── nginx-port.md          un souvenir (le nom du fichier est son id)
-├── preference-langue.md
+├── can-rx-buffer.md       un souvenir (le nom du fichier est son id)
+├── watchdog-stm32.md
 ├── INDEX.md               sommaire généré, ne pas éditer
-└── .trash/                souvenirs oubliés : nginx-port.1796147106.md
+└── .trash/                souvenirs oubliés : can-rx-buffer.1796147106.md
 ```
 
 ```markdown
 ---
-id: nginx-port
-title: Port de dev de Nginx
-tags: [nginx, web]
+id: can-rx-buffer
+title: Buffer RX du driver CAN
+tags: [can, driver, stm32]
 created: 2026-12-01T18:45:06+01:00
 updated: 2026-12-01T18:45:06+01:00
 hits: 3
 ---
-Le serveur Nginx écoute sur 8080 en dev.
+`CAN_RX_QUEUE_LEN` vaut 32 dans `can_drv.h` : à 500 kbit/s, 16 trames perdaient
+des messages pendant les rafales du calculateur moteur (relevé le 2026-11-28).
 ```
 
 Tu peux créer ou modifier ces fichiers à la main : zememdb compare les dates de modification à
@@ -241,7 +242,7 @@ première ligne). Le dossier se versionne très bien avec git.
 
 1. **Normaliser** : minuscules, accents retirés (`é → e`), en gardant les positions pour les extraits.
 2. **Découper** en mots, retirer les mots vides français, anglais et malgaches.
-3. **Raciner** : suffixes courants retirés (`serveurs`, `servers` → `serv`).
+3. **Raciner** : suffixes courants retirés (`drivers`, `driver` → `driv` ; `trames` → `tram`).
 4. **Corriger** un terme inconnu : voisins à une faute près (index des suppressions, façon
    SymSpell), puis voisins en trigrammes (Jaccard ≥ 0,45), avec un poids réduit.
 5. **Scorer** avec BM25 (`k1 = 1,4`, `b = 0,75`) ; un mot dans les tags compte 4 fois, dans le titre 3 fois.
@@ -283,7 +284,7 @@ un test de charge de 2 000 notes.
 
 ## Limites
 
-- **Recherche lexicale** : « voiture » ne trouve pas « automobile » si aucun des deux mots n'est
+- **Recherche lexicale** : « tampon » ne trouve pas « buffer » si aucun des deux mots n'est
   dans la requête. Le LLM client doit fournir les synonymes.
 - **Index en mémoire** : confortable jusqu'à quelques dizaines de milliers de souvenirs.
 - **Un processus par client** : deux clients écrivant au même instant le même souvenir, la

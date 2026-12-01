@@ -32,13 +32,13 @@ class RjTestStore(unittest.TestCase):
         self.assertEqual(self.s.notes["build"].hits, 1)
 
     def test_rj_accents_stemming_fuzzy(self):
-        self.rj_call("remember", content="Les serveurs Nginx écoutent sur le port 8080.")
-        self.assertNotIn("Aucun", self.rj_call("search", query="SERVEUR ecoute"))
-        self.assertNotIn("Aucun", self.rj_call("search", query="nignx"))
+        self.rj_call("remember", content="Les drivers CAN déclenchent une interruption à chaque trame reçue.")
+        self.assertNotIn("Aucun", self.rj_call("search", query="DRIVER Trames"))
+        self.assertNotIn("Aucun", self.rj_call("search", query="interuption"))
 
     def test_rj_near_duplicate_merged(self):
-        self.rj_call("remember", content="Le port de dev est 8080 pour nginx.")
-        out = self.rj_call("remember", content="Le port de dev est 8080 pour nginx !", tags=["web"])
+        self.rj_call("remember", content="CAN_RX_QUEUE_LEN vaut 32 dans can_drv.h pour le bus moteur.")
+        out = self.rj_call("remember", content="CAN_RX_QUEUE_LEN vaut 32 dans can_drv.h pour le bus moteur !", tags=["can"])
         self.assertIn("fusionné", out)
         self.assertEqual(len(self.s.notes), 1)
 

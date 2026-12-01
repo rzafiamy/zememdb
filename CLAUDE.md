@@ -25,18 +25,18 @@ La recherche est **lexicale (BM25), sans embeddings** : elle ignore accents, maj
 de frappe légères, mais ne comprend pas les synonymes. Donne donc **plusieurs mots-clés et leurs
 synonymes, en français et en anglais** :
 
-- bon : `search(query="déploiement deploy mise en production release serveur")`
-- mauvais : `search(query="comment on déploie ?")`
+- bon : `search(query="watchdog chien de garde IWDG reset redémarrage timeout")`
+- mauvais : `search(query="pourquoi la carte redémarre ?")`
 
-Filtre par tag si tu connais le domaine : `search(query="port", tags=["nginx"])`.
+Filtre par tag si tu connais le domaine : `search(query="buffer taille", tags=["can"])`.
 `list` donne une vue d'ensemble ; `recall()` sans argument liste les plus récents.
 
 ### Comment mémoriser
 
 - **Un souvenir = un sujet**, rédigé pour être compris seul, sans le contexte de la conversation.
-- Première ligne = titre clair (`# Build de l'image ISO`), puis les faits. Dates absolues
+- Première ligne = titre clair (`# Watchdog du MCU STM32`), puis les faits. Dates absolues
   (« le 2026-12-01 », jamais « hier »).
-- 1 à 4 **tags** courts et stables (`projet-x`, `preference`, `build`) : ils pèsent lourd dans la recherche.
+- 1 à 4 **tags** courts et stables (`can`, `stm32`, `preference`) : ils pèsent lourd dans la recherche.
 - Pour les préférences et corrections, ajoute le **pourquoi** (`**Pourquoi :**`) et quand l'appliquer.
 - Avant de créer, cherche s'il existe déjà un souvenir sur le sujet : si oui, `update` (avec
   `append=true` pour compléter) plutôt que `remember`.
