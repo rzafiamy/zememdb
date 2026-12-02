@@ -5,6 +5,21 @@ Format : [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) ; versions : [
 
 ## [Non publié]
 
+### Ajouté
+
+- Recherche sémantique en option : embeddings et reranker d'un endpoint compatible OpenAI
+  (`/embeddings`, `/rerank`), fusionnés à BM25 par rang réciproque (RRF). Activée par `--zekai`
+  (réglages de ZeKai) ou `ZEMEMDB_API_URL`, `ZEMEMDB_API_KEY`, `ZEMEMDB_EMBED_MODEL`,
+  `ZEMEMDB_RERANK_MODEL`. Sans configuration ou en cas de panne, retour à BM25 seul.
+- Cache des vecteurs `.embeddings.json`, recalculé seulement pour les souvenirs modifiés.
+- `index` indique l'état de la recherche sémantique ; la description de l'outil `search` dit au
+  modèle si la recherche comprend le sens.
+- Tests avec un faux endpoint local (sens, cache, sans reranker, panne, configuration).
+
+### Modifié
+
+- Un score de recherche inférieur à 0,01 s'affiche en notation scientifique.
+
 ## [1.0.0] - 2026-12-01
 
 ### Ajouté

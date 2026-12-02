@@ -4,8 +4,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -116,6 +118,148 @@ class RjTestProtocol(unittest.TestCase):
             self.assertIn("créé", run("remember", "Python est installé en 3.12", "--tags", "python").stdout)
             self.assertIn("python", run("search", "python").stdout)
             self.assertEqual(run("forget", "inconnu").returncode, 1)
+
+
+# Faux endpoint compatible OpenAI : un « sens » par concept, pour que « grésille » et « crackle »
+# se retrouvent sans mot commun, comme avec un vrai modèle d'embeddings.
+CONCEPTS = {"son": 0, "audio": 0, "grésille": 0, "crackle": 0, "haut-parleur": 0,
+            "cuisine": 1, "crêpes": 1, "farine": 1, "recette": 1}
+
+
+def rj_fake_vector(text):
+    v = [0.05, 0.05, 0.05]
+    for w in text.lower().split():
+        if w.strip(".,:") in CONCEPTS:
+            v[CONCEPTS[w.strip(".,:")]] += 1
+    return v
+
+
+class RjFakeEndpoint(BaseHTTPRequestHandler):
+    calls = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        RjFakeEndpoint.calls.append((self.path, self.headers.get("Authorization")))
+        if self.path == "/v1/embeddings":
+            out = {"data": [{"index": i, "embedding": rj_fake_vector(t)} for i, t in enumerate(body["input"])]}
+        elif self.path == "/v1/rerank":
+            q = rj_fake_vector(body["query"])
+            out = {"results": [{"index": i, "relevance_score": 0.9 if rj_fake_vector(d)[:2] == q[:2]
+                                and max(q[:2]) > 1 else 0.00001} for i, d in enumerate(body["documents"])]}
+        else:
+            self.send_error(404)
+            return
+        data = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+class RjTestSemantic(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.http = HTTPServer(("127.0.0.1", 0), RjFakeEndpoint)
+        threading.Thread(target=cls.http.serve_forever, daemon=True).start()
+        cls.url = f"http://127.0.0.1:{cls.http.server_port}/v1"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.http.shutdown()
+        cls.http.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        RjFakeEndpoint.calls.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def rj_store(self, url=None, rerank="rr"):
+        return Z.MemoryStore(self.tmp.name, Z.Semantic(url or self.url, "k", "emb", rerank, "test"))
+
+    def rj_fill(self, s):
+        s.rj_remember("# Problème de son\nLe haut-parleur fait un crackle pendant la lecture.", id="audio")
+        s.rj_remember("# Recette\nCrêpes : farine, oeufs, lait.", id="cuisine")
+        s.rj_remember("# Réseau\nLe routeur est en 192.168.1.1.", id="reseau")
+
+    def test_rj_meaning_without_common_word(self):
+        s = self.rj_store()
+        self.rj_fill(s)
+        self.assertEqual(s.rj_search("grésille", 5, semantic=False), [])   # BM25 : aucun mot commun
+        res = s.rj_search("grésille", 5)
+        self.assertEqual([n.id for _, n, _ in res], ["audio"])
+        self.assertIn(("/v1/rerank", "Bearer k"), RjFakeEndpoint.calls)
+
+    def test_rj_vectors_cached_on_disk(self):
+        s = self.rj_store()
+        self.rj_fill(s)
+        s.rj_search("grésille", 5)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp.name, Z.VEC_FILE)))
+        s2 = self.rj_store()
+        self.assertEqual(len(s2.vecs), 3)
+        RjFakeEndpoint.calls.clear()
+        s2.rj_search("grésille", 5)
+        embeds = [c for c in RjFakeEndpoint.calls if c[0] == "/v1/embeddings"]
+        self.assertEqual(len(embeds), 1)  # la requête seulement, les souvenirs viennent du cache
+        s2.rj_update("reseau", content="Le routeur est en 10.0.0.1.")
+        RjFakeEndpoint.calls.clear()
+        s2.rj_search("routeur", 5)
+        self.assertEqual(len([c for c in RjFakeEndpoint.calls if c[0] == "/v1/embeddings"]), 2)
+
+    def test_rj_without_reranker(self):
+        s = self.rj_store(rerank="")
+        self.rj_fill(s)
+        self.assertEqual([n.id for _, n, _ in s.rj_search("grésille", 5)], ["audio"])
+        self.assertNotIn("/v1/rerank", [c[0] for c in RjFakeEndpoint.calls])
+
+    def test_rj_fallback_when_endpoint_down(self):
+        s = self.rj_store(url="http://127.0.0.1:9/v1")   # port fermé
+        self.rj_fill(s)
+        t = time.perf_counter()
+        res = s.rj_search("routeur", 5)
+        self.assertEqual([n.id for _, n, _ in res], ["reseau"])     # BM25 seul
+        self.assertFalse(s.sem.rj_ready("/embeddings"))               # en pause
+        s.rj_search("crêpes", 5)
+        self.assertLess(time.perf_counter() - t, Z.TIMEOUT)
+        self.assertIn("vectorisés", s.rj_reindex())
+
+    def test_rj_dedup_stays_lexical(self):
+        s = self.rj_store()
+        s.rj_remember("# Son\nLe haut-parleur grésille.", id="a")
+        RjFakeEndpoint.calls.clear()
+        s.rj_remember("# Crêpes\nfarine et lait", id="b")
+        self.assertEqual(RjFakeEndpoint.calls, [])  # remember n'appelle jamais l'endpoint
+
+    def test_rj_config(self):
+        keys = ("ZEMEMDB_API_URL", "ZEMEMDB_API_KEY", "ZEMEMDB_EMBED_MODEL", "ZEMEMDB_RERANK_MODEL",
+                "XDG_CONFIG_HOME", "ZEKAI_BASE_URL", "ZEKAI_API_KEY")
+        old = {k: os.environ.pop(k, None) for k in keys}
+        try:
+            os.environ["XDG_CONFIG_HOME"] = self.tmp.name
+            self.assertIsNone(Z.rj_load_semantic(False))
+            self.assertIsNone(Z.rj_load_semantic(True))    # pas de config ZeKai : BM25 seul
+            os.makedirs(os.path.join(self.tmp.name, "zekai"))
+            with open(os.path.join(self.tmp.name, "zekai", "config.toml"), "w") as f:
+                f.write('[model]\nbase_url = ""\napi_key = "sk"\n[memory]\n'
+                        'embedding_model = "granite"\nrerank_model = "bge"\n')
+            sem = Z.rj_load_semantic(True)
+            self.assertEqual((sem.url, sem.key, sem.embed_model, sem.rerank_model),
+                             (Z.ZEKAI_ENDPOINT, "sk", "granite", "bge"))
+            os.environ["ZEMEMDB_RERANK_MODEL"] = "off"
+            os.environ["ZEMEMDB_API_URL"] = "http://x/v1/"
+            sem = Z.rj_load_semantic(True)
+            self.assertEqual((sem.url, sem.rerank_model), ("http://x/v1", ""))
+            self.assertIn("meaning", json.dumps(Z.rj_tools(Z.MemoryStore(self.tmp.name, sem))))
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
 
 
 class RjTestPerf(unittest.TestCase):

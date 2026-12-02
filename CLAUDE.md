@@ -21,9 +21,10 @@ ce qu'un assistant mémorise, l'autre le retrouve. Chaque souvenir est un fichie
 
 ### Comment chercher
 
-La recherche est **lexicale (BM25), sans embeddings** : elle ignore accents, majuscules et fautes
-de frappe légères, mais ne comprend pas les synonymes. Donne donc **plusieurs mots-clés et leurs
-synonymes, en français et en anglais** :
+La recherche est **lexicale (BM25)** : elle ignore accents, majuscules et fautes de frappe
+légères, mais ne comprend pas les synonymes. Si l'option sémantique est active (la description de
+`search` parle alors de « meaning »), elle comprend aussi le sens ; les mots-clés aident quand même.
+Donne donc **plusieurs mots-clés et leurs synonymes, en français et en anglais** :
 
 - bon : `search(query="watchdog chien de garde IWDG reset redémarrage timeout")`
 - mauvais : `search(query="pourquoi la carte redémarre ?")`

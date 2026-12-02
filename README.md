@@ -25,6 +25,7 @@ chaque souvenir est un fichier Markdown lisible, éditable à la main et version
 - [Ligne de commande](#ligne-de-commande)
 - [Format des fichiers](#format-des-fichiers)
 - [Comment marche la recherche](#comment-marche-la-recherche)
+- [Option : embeddings et reranker](#option--embeddings-et-reranker)
 - [Configuration](#configuration)
 - [Conventions du code](#conventions-du-code)
 - [Tests](#tests)
@@ -41,6 +42,10 @@ zememdb mise sur une recherche lexicale bien réglée **et sur le LLM client** :
 reformule la requête et ajoute les synonymes. Les instructions fournies (`CLAUDE.md`,
 `.github/copilot-instructions.md`) le lui demandent explicitement.
 
+Si un endpoint d'embeddings et de reranking est à portée, zememdb sait s'en servir **en option**
+(voir [Option : embeddings et reranker](#option--embeddings-et-reranker)) ; sans lui, ou s'il tombe,
+il revient à cette recherche lexicale.
+
 ## Fonctionnalités
 
 - **7 outils MCP** : `remember`, `recall`, `search`, `list`, `update`, `forget`, `index`.
@@ -52,6 +57,8 @@ reformule la requête et ajoute les synonymes. Les instructions fournies (`CLAUD
 - **`INDEX.md`** régénéré à chaque écriture : un sommaire par tag, lisible sans MCP.
 - **Sûr** : écritures atomiques, `forget` déplace dans `.trash/` au lieu d'effacer, ids vérifiés
   (pas d'accès hors du dossier).
+- **Option sémantique** : embeddings + reranker d'un endpoint compatible OpenAI (par exemple les
+  réglages de ZeKai), fusionnés à BM25 ; retour automatique à BM25 seul en cas d'absence ou de panne.
 - **Même mémoire en ligne de commande**, pour les scripts et les agents sans MCP.
 - Python 3.9+, **bibliothèque standard uniquement**, Linux, macOS et Windows.
 
@@ -251,6 +258,55 @@ première ligne). Le dossier se versionne très bien avec git.
 
 Les réglages sont des constantes en tête de `zememdb.py`.
 
+## Option : embeddings et reranker
+
+Avec un endpoint compatible OpenAI qui offre `/embeddings` (et, si possible, `/rerank` au format
+Cohere / Jina / llama.cpp), la recherche comprend aussi le sens : « le son grésille » trouve
+le souvenir sur l'audio qui « crackle », sans mot commun.
+
+**Activer**, au choix :
+
+```bash
+# réutiliser les réglages de ZeKai (~/.config/zekai/config.toml) :
+#   [model] base_url, api_key ; [memory] embedding_model, rerank_model
+claude mcp add zememdb --scope user -- python3 /chemin/vers/zememdb/zememdb.py --zekai
+
+# ou n'importe quel endpoint (Ollama, LM Studio, llama.cpp, TEI…)
+export ZEMEMDB_API_URL=http://localhost:8080/v1
+export ZEMEMDB_EMBED_MODEL=bge-m3
+export ZEMEMDB_RERANK_MODEL=bge-reranker-v2-m3   # facultatif
+export ZEMEMDB_API_KEY=...                         # facultatif
+```
+
+| Réglage | Rôle |
+|---|---|
+| `--zekai` ou `ZEMEMDB_ZEKAI=1` | lit l'endpoint, la clé et les deux modèles de ZeKai (`ZEKAI_BASE_URL` et `ZEKAI_API_KEY` priment, comme pour ZeKai ; `base_url` vide = endpoint Makix) |
+| `ZEMEMDB_API_URL` | base de l'endpoint (`…/v1`) ; prime sur ZeKai |
+| `ZEMEMDB_API_KEY` | clé envoyée en `Authorization: Bearer` ; prime sur ZeKai |
+| `ZEMEMDB_EMBED_MODEL` | modèle d'embeddings ; `off` le coupe |
+| `ZEMEMDB_RERANK_MODEL` | modèle de reranking ; `off` le coupe |
+
+**Déroulé d'une recherche** (`search`, `recall` avec `query`) :
+
+1. BM25 classe les souvenirs comme d'habitude ;
+2. la requête est vectorisée, comparée (cosinus) aux vecteurs des souvenirs ;
+3. les deux classements (50 premiers de chacun) sont fusionnés par rang réciproque (RRF, k = 60) ;
+4. le reranker trie les 20 meilleurs candidats ;
+5. un résultat est gardé si le reranker le confirme (≥ 0,01), ou si son sens se détache nettement
+   (cosinus ≥ 0,80 et au moins 0,05 au-dessus de la moyenne), ou s'il partage des mots avec la
+   requête sans que le reranker ne l'écarte (≥ 0,001). Les scores affichés sont alors ceux du reranker (0 à 1).
+
+**Retour à BM25** : sans modèle configuré, rien ne change. Si l'endpoint ne répond pas (10 s au
+plus), l'étape en panne est sautée pendant 5 minutes, avec un message sur stderr : sans vecteurs,
+l'ordre BM25 (éventuellement reranké) ; sans reranker, la fusion RRF ; sans rien, BM25 seul.
+`remember` (anti-doublon) n'appelle jamais l'endpoint.
+
+**Vecteurs** : mis en cache dans `.embeddings.json` (à côté des souvenirs, ignoré par l'index),
+recalculés seulement pour un souvenir modifié ou si le modèle change. Une recherche vectorise au
+plus 8 s de souvenirs en retard ; `index` les vectorise tous et dit combien le sont.
+Chaque souvenir envoyé à l'endpoint est son titre, ses tags et son corps (1 500 caractères au plus) :
+**n'active l'option qu'avec un endpoint de confiance**.
+
 ## Configuration
 
 | Réglage | Défaut | Rôle |
@@ -284,8 +340,11 @@ un test de charge de 2 000 notes.
 
 ## Limites
 
-- **Recherche lexicale** : « tampon » ne trouve pas « buffer » si aucun des deux mots n'est
-  dans la requête. Le LLM client doit fournir les synonymes.
+- **Recherche lexicale** (sans l'option sémantique) : « tampon » ne trouve pas « buffer » si aucun
+  des deux mots n'est dans la requête. Le LLM client doit fournir les synonymes.
+- **Option sémantique** : chaque recherche fait un ou deux appels réseau (environ 0,3 s mesuré le
+  2026-12-02 avec les modèles de ZeKai) ; le cosinus est calculé en Python pur, sensible au-delà de
+  quelques milliers de souvenirs.
 - **Index en mémoire** : confortable jusqu'à quelques dizaines de milliers de souvenirs.
 - **Un processus par client** : deux clients écrivant au même instant le même souvenir, la
   dernière écriture gagne (les fichiers ne sont jamais corrompus).

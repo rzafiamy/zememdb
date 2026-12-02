@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-zememdb : mémoire persistante pour assistants IA (Claude, GitHub Copilot…), sans embeddings.
+zememdb : mémoire persistante pour assistants IA (Claude, GitHub Copilot…), sans embeddings
+obligatoires.
 
 Un serveur MCP en stdio, écrit en Python 3.9+ avec la bibliothèque standard uniquement.
 Un souvenir = un fichier Markdown lisible et éditable à la main.
@@ -10,6 +11,9 @@ Stockage   : --dir DOSSIER, sinon $ZEMEMDB_DIR, sinon ~/.zememdb
 Recherche  : BM25 pondéré par champs (titre, tags, corps)
              + normalisation (minuscules, sans accents) + stemming léger fr/en
              + tolérance aux fautes (trigrammes) + bonus récence / usage.
+Option     : --zekai ou ZEMEMDB_EMBED_MODEL / ZEMEMDB_RERANK_MODEL : embeddings et reranker d'un
+             endpoint compatible OpenAI (/embeddings, /rerank), fusionnés à BM25 par RRF.
+             Sans configuration, ou si l'endpoint tombe, la recherche reste BM25 seule.
 
 Usage :
     python3 zememdb.py                      serveur MCP stdio (défaut)
@@ -31,14 +35,19 @@ Licence MIT, © 2026 RZL.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import heapq
 import json
 import math
+import operator
 import os
 import re
 import sys
 import time
 import unicodedata
+import urllib.request
+from array import array
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -54,6 +63,22 @@ FUZZY_MIN, FUZZY_W = 0.45, 0.6  # seuil Jaccard des trigrammes / poids d'un term
 EDIT1_SCORE = 0.8               # similarité attribuée à un terme à une faute près
 DEDUP = 0.8                     # Jaccard au-delà duquel remember met à jour au lieu de créer
 HALF_LIFE = 60 * 86400          # demi-vie du bonus de récence (secondes)
+
+# recherche sémantique optionnelle (embeddings + reranker d'un endpoint compatible OpenAI)
+VEC_FILE = ".embeddings.json"   # cache des vecteurs, à côté des souvenirs
+EMBED_CLIP = 1500               # caractères envoyés par souvenir (milieu coupé au-delà)
+EMBED_BATCH = 32                # souvenirs par appel à /embeddings
+EMBED_BUDGET = 8.0              # secondes d'embedding au plus pendant une recherche (le reste suit)
+POOL = 50                       # candidats de chaque liste (BM25, vecteurs) avant fusion
+RRF_K = 60                      # fusion par rang réciproque : 1 / (RRF_K + rang)
+RERANK_POOL = 20                # candidats fusionnés soumis au reranker
+RERANK_KEEP = 0.01              # score reranker qui suffit à garder un résultat
+RERANK_FLOOR = 0.001            # en dessous, même un résultat BM25 est écarté (bge-reranker est tranchant)
+SIM_KEEP = 0.80                 # cosinus qui garde un résultat sans mot commun avec la requête…
+SIM_LIFT = 0.05                 # … s'il dépasse aussi de tant la moyenne des candidats (le bruit)
+PAUSE = 300                     # secondes de BM25 seul après une panne de l'endpoint
+TIMEOUT = 10                    # secondes par appel HTTP
+ZEKAI_ENDPOINT = "https://edpt-04.makix.fr/v1"   # endpoint par défaut de ZeKai
 
 # ───────────────────────────── texte ─────────────────────────────
 
@@ -175,7 +200,7 @@ def rj_parse_markdown(text: str) -> tuple[dict, str]:
 class Note:
     """Un souvenir : métadonnées + corps + statistiques d'index."""
     __slots__ = ("id", "path", "mtime", "title", "tags", "created", "updated",
-                 "hits", "body", "tf", "length", "ts")
+                 "hits", "body", "tf", "length", "ts", "vkey")
 
     def __init__(self, id, path, title, tags, created, updated, hits, body, mtime=0):
         self.id, self.path, self.mtime = id, path, mtime
@@ -183,6 +208,7 @@ class Note:
         self.created, self.updated, self.hits = created, updated, hits
         self.tf: Counter = Counter()
         self.length, self.ts = 0, 0.0
+        self.vkey = ""  # empreinte du texte vectorisé (calculée à la demande)
 
     def rj_render(self) -> str:
         return (f"---\nid: {self.id}\ntitle: {rj_oneline(self.title)}\ntags: [{', '.join(self.tags)}]\n"
@@ -190,10 +216,153 @@ class Note:
                 f"{self.body.strip()}\n")
 
 
-class MemoryStore:
-    """Index BM25 en mémoire, synchronisé avec les fichiers .md du dossier."""
+def rj_clip_middle(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: n // 2] + " … " + s[-(n // 2):]
 
-    def __init__(self, root: str):
+
+def rj_unit_vector(v) -> array:
+    a = array("f", v)
+    norm = math.sqrt(sum(x * x for x in a)) or 1.0
+    return array("f", (x / norm for x in a))
+
+
+def rj_dot(a: array, b: array) -> float:
+    return sum(map(operator.mul, a, b))
+
+
+def rj_log(msg: str):
+    print(f"[{NAME}] {msg}", file=sys.stderr, flush=True)
+
+
+class Semantic:
+    """Client optionnel d'un endpoint compatible OpenAI : /embeddings et /rerank.
+    Une panne est notée sur stderr et met l'étape en pause (PAUSE) : la recherche retombe sur BM25."""
+
+    def __init__(self, url: str, key: str, embed_model: str, rerank_model: str, source: str):
+        self.url, self.key, self.source = url.rstrip("/"), key, source
+        self.embed_model, self.rerank_model = embed_model, rerank_model
+        self.paused = {"/embeddings": 0.0, "/rerank": 0.0}
+
+    def rj_describe(self) -> str:
+        parts = [f"embeddings {self.embed_model}" if self.embed_model else "",
+                 f"reranker {self.rerank_model}" if self.rerank_model else ""]
+        return f"{self.source} : " + ", ".join(p for p in parts if p)
+
+    def rj_ready(self, path: str) -> bool:
+        model = self.embed_model if path == "/embeddings" else self.rerank_model
+        return bool(model) and time.time() >= self.paused[path]
+
+    def rj_fail(self, path: str, why):
+        self.paused[path] = time.time() + PAUSE
+        rj_log(f"{path} indisponible ({why}) : sans lui pendant {PAUSE // 60} min")
+
+    def rj_post(self, path: str, body: dict):
+        head = {"Content-Type": "application/json"}
+        if self.key:
+            head["Authorization"] = f"Bearer {self.key}"
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode("utf-8"), head)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except (OSError, ValueError) as e:  # URLError, HTTPError, timeout, JSON invalide
+            self.rj_fail(path, e)
+            return None
+
+    def rj_embed(self, texts: list[str]):
+        """Un vecteur unitaire par texte, ou None si l'endpoint ne répond pas correctement."""
+        v = self.rj_post("/embeddings", {"model": self.embed_model, "input": texts})
+        if v is None:
+            return None
+        try:
+            rows = sorted(v["data"], key=lambda d: d.get("index", 0))
+            out = [rj_unit_vector(d["embedding"]) for d in rows]
+            if len(out) == len(texts) and all(len(x) == len(out[0]) > 0 for x in out):
+                return out
+        except (TypeError, KeyError, AttributeError, ValueError):
+            pass
+        self.rj_fail("/embeddings", "réponse incomplète")
+        return None
+
+    def rj_rerank(self, query: str, docs: list[str]):
+        """Un score 0..1 par document (logits ramenés par sigmoïde), ou None."""
+        v = self.rj_post("/rerank", {"model": self.rerank_model, "query": rj_clip_middle(query, 1000),
+                                     "documents": docs})
+        if v is None:
+            return None
+        try:
+            out = [None] * len(docs)
+            for r in v["results"]:
+                s = r.get("relevance_score", r.get("score"))
+                out[int(r["index"])] = float(s)
+            if None not in out:
+                if any(not 0.0 <= s <= 1.0 for s in out):
+                    out = [1 / (1 + math.exp(-max(-50.0, min(50.0, s)))) for s in out]
+                return out
+        except (TypeError, KeyError, ValueError, IndexError):
+            pass
+        self.rj_fail("/rerank", "réponse incomplète")
+        return None
+
+
+def rj_read_toml(path: str) -> dict:
+    """Lit un TOML (tomllib en Python 3.11+, sinon les paires clé = "valeur" simples)."""
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except ImportError:
+        pass
+    except (OSError, ValueError):
+        return {}
+    out: dict = {}
+    sec = out
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*\[([\w.-]+)\]\s*$", line)
+                if m:
+                    sec = out.setdefault(m.group(1), {})
+                    continue
+                m = re.match(r'\s*([\w-]+)\s*=\s*"([^"]*)"\s*$', line)
+                if m:
+                    sec[m.group(1)] = m.group(2)
+    except OSError:
+        return {}
+    return out
+
+
+def rj_load_semantic(use_zekai: bool):
+    """Configuration de la recherche sémantique, ou None (BM25 seul).
+
+    --zekai lit ~/.config/zekai/config.toml comme ZeKai : [model] base_url et api_key
+    (ZEKAI_BASE_URL / ZEKAI_API_KEY prioritaires), [memory] embedding_model et rerank_model.
+    ZEMEMDB_API_URL, ZEMEMDB_API_KEY, ZEMEMDB_EMBED_MODEL, ZEMEMDB_RERANK_MODEL priment ;
+    un modèle vide ou "off" désactive son étape."""
+    env = os.environ.get
+    url = key = emb = rr = ""
+    source = "endpoint"
+    if use_zekai:
+        cfg_dir = env("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        cfg = rj_read_toml(os.path.join(cfg_dir, "zekai", "config.toml"))
+        model, mem = cfg.get("model") or {}, cfg.get("memory") or {}
+        url = env("ZEKAI_BASE_URL") or model.get("base_url") or ZEKAI_ENDPOINT
+        key = env("ZEKAI_API_KEY") or model.get("api_key") or ""
+        emb, rr = mem.get("embedding_model") or "", mem.get("rerank_model") or ""
+        source = "ZeKai"
+    url = env("ZEMEMDB_API_URL") or url
+    key = env("ZEMEMDB_API_KEY") or key
+    emb = env("ZEMEMDB_EMBED_MODEL", emb).strip()
+    rr = env("ZEMEMDB_RERANK_MODEL", rr).strip()
+    emb, rr = ("" if m.lower() == "off" else m for m in (emb, rr))
+    if not url or not (emb or rr):
+        return None
+    return Semantic(url, key, emb, rr, source)
+
+
+class MemoryStore:
+    """Index BM25 en mémoire, synchronisé avec les fichiers .md du dossier ; vecteurs en option."""
+
+    def __init__(self, root: str, sem: Semantic | None = None):
         self.root = os.path.abspath(os.path.expanduser(root))
         self.trash = os.path.join(self.root, ".trash")
         self.notes: dict[str, Note] = {}
@@ -201,8 +370,12 @@ class MemoryStore:
         self.tri: dict[str, set[str]] = defaultdict(set)           # trigramme -> termes
         self.dels: dict[str, set[str]] = defaultdict(set)          # variante -1 lettre -> termes
         self.total = 0
+        self.sem = sem
+        self.vecs: dict[str, tuple[str, array]] = {}               # id -> (empreinte, vecteur)
         os.makedirs(self.root, exist_ok=True)
         self.rj_sync()
+        if sem and sem.embed_model:
+            self.rj_load_vectors()
 
     def rj_path(self, id: str) -> str:
         return os.path.join(self.root, id + ".md")
@@ -228,6 +401,7 @@ class MemoryStore:
             tf[t] += W_TAGS
         n.tf, n.length = tf, sum(tf.values())
         n.ts = rj_to_ts(n.updated, n.mtime / 1e9)
+        n.vkey = ""
         self.notes[n.id] = n
         self.total += n.length
         for t, c in tf.items():
@@ -283,6 +457,106 @@ class MemoryStore:
         if reindex:
             self.rj_index(n)
 
+    # ── vecteurs (optionnels) ──
+    @staticmethod
+    def rj_vec_text(n: Note) -> str:
+        return rj_clip_middle(f"{n.title}\n{' '.join(n.tags)}\n{n.body.strip()}", EMBED_CLIP)
+
+    def rj_vec_key(self, n: Note) -> str:
+        if not n.vkey:
+            n.vkey = hashlib.sha1(self.rj_vec_text(n).encode("utf-8")).hexdigest()[:16]
+        return n.vkey
+
+    def rj_load_vectors(self):
+        try:
+            with open(os.path.join(self.root, VEC_FILE), encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("model") != self.sem.embed_model:
+                return  # autre modèle : tout est à recalculer
+            for id, (h, b64) in data.get("vecs", {}).items():
+                a = array("f")
+                a.frombytes(base64.b64decode(b64))
+                self.vecs[id] = (h, a)
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.vecs = {}
+
+    def rj_save_vectors(self):
+        data = {"model": self.sem.embed_model,
+                "vecs": {id: [h, base64.b64encode(a.tobytes()).decode("ascii")]
+                         for id, (h, a) in sorted(self.vecs.items())}}
+        path = os.path.join(self.root, VEC_FILE)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+
+    def rj_sync_vectors(self, budget: float | None = EMBED_BUDGET) -> int:
+        """Vectorise les souvenirs nouveaux ou modifiés, dans la limite de `budget` secondes
+        (None : tous). Renvoie le nombre de souvenirs encore sans vecteur à jour."""
+        changed = False
+        for id in list(self.vecs.keys() - self.notes.keys()):
+            del self.vecs[id]
+            changed = True
+        todo = [n for n in self.notes.values()
+                if self.vecs.get(n.id, ("",))[0] != self.rj_vec_key(n)]
+        t0 = time.monotonic()
+        while todo and self.sem.rj_ready("/embeddings"):
+            if budget is not None and time.monotonic() - t0 > budget:
+                break
+            batch, todo = todo[:EMBED_BATCH], todo[EMBED_BATCH:]
+            vs = self.sem.rj_embed([self.rj_vec_text(n) for n in batch])
+            if vs is None:
+                todo = batch + todo
+                break
+            for n, v in zip(batch, vs):
+                self.vecs[n.id] = (self.rj_vec_key(n), v)
+            changed = True
+        if changed:
+            self.rj_save_vectors()
+        return len(todo)
+
+    def rj_hybrid(self, query: str, k: int, keep, ranked: list, qset: set) -> list:
+        """BM25 + cosinus fusionnés par rang réciproque (RRF), puis reranker. Chaque étape
+        indisponible est sautée : sans rien, l'ordre BM25 reste tel quel."""
+        sem = self.sem
+        fused: dict[str, float] = defaultdict(float)
+        lexical = {n.id for _, n in ranked}
+        for r, (_, n) in enumerate(ranked[:POOL]):
+            fused[n.id] += 1 / (RRF_K + r + 1)
+        sims: dict[str, float] = {}
+        sim_min = 2.0  # cosinus à atteindre pour être gardé sur le sens seul
+        if sem.rj_ready("/embeddings"):
+            qv = sem.rj_embed([rj_clip_middle(query, EMBED_CLIP)])
+            if qv:
+                self.rj_sync_vectors()
+                qv = qv[0]
+                cands = [(rj_dot(qv, v), id) for id, (_, v) in self.vecs.items()
+                         if len(v) == len(qv) and id in self.notes and keep(self.notes[id])]
+                if cands:
+                    sim_min = max(SIM_KEEP, sum(c[0] for c in cands) / len(cands) + SIM_LIFT)
+                for r, (sim, id) in enumerate(heapq.nlargest(POOL, cands)):
+                    sims[id] = sim
+                    fused[id] += 1 / (RRF_K + r + 1)
+        if not sims:  # pas de vecteurs : l'ordre BM25 seul, éventuellement reranké
+            fused = {n.id: s for s, n in ranked[:POOL]}
+        order = sorted(fused, key=lambda id: -fused[id])
+        scores = None
+        if order and sem.rj_ready("/rerank"):
+            head = order[:RERANK_POOL]
+            scores = sem.rj_rerank(query, [self.rj_vec_text(self.notes[id]) for id in head])
+        out = []
+        if scores:  # gardé si le reranker le confirme, ou le sens, ou les mots sans veto du reranker
+            reranked = sorted(zip(order[:RERANK_POOL], scores), key=lambda x: -x[1])
+            for id, s in reranked:
+                if (s >= RERANK_KEEP or sims.get(id, 0.0) >= sim_min
+                        or (id in lexical and s >= RERANK_FLOOR)):
+                    out.append((s, self.notes[id], qset))
+            out += [(fused[id], self.notes[id], qset) for id in order[RERANK_POOL:] if id in lexical]
+        else:
+            out = [(fused[id], self.notes[id], qset) for id in order
+                   if id in lexical or sims.get(id, 0.0) >= sim_min]
+        return out[:k]
+
     # ── recherche ──
     def rj_expand(self, qterms: list[str]) -> dict[str, float]:
         """Termes connus gardés tels quels ; un terme inconnu est remplacé par ses voisins :
@@ -309,11 +583,12 @@ class MemoryStore:
                     out[t] = max(out.get(t, 0), j * FUZZY_W)
         return out
 
-    def rj_search(self, query: str, k: int, tags=None) -> list[tuple[float, Note, set]]:
+    def rj_search(self, query: str, k: int, tags=None, semantic: bool = True) -> list[tuple[float, Note, set]]:
         tags = rj_norm_tags(tags)
         keep = (lambda n: all(t in n.tags for t in tags)) if tags else (lambda n: True)
         q = self.rj_expand(rj_tokens(query or ""))
-        if not q:  # pas de requête exploitable : filtre par tags, plus récents d'abord
+        semantic = semantic and self.sem is not None and bool((query or "").strip())
+        if not q and not semantic:  # pas de requête exploitable : filtre par tags, plus récents d'abord
             if not tags:
                 return []
             pool = [n for n in self.notes.values() if keep(n)]
@@ -334,6 +609,9 @@ class MemoryStore:
             if keep(n):
                 boost = 1 + 0.1 * math.log1p(n.hits) + 0.2 * 0.5 ** (max(0, now - n.ts) / HALF_LIFE)
                 ranked.append((s * boost, n))
+        if semantic:
+            ranked.sort(key=lambda x: -x[0])
+            return self.rj_hybrid(query, k, keep, ranked, set(q))
         return [(s, n, set(q)) for s, n in heapq.nlargest(k, ranked, key=lambda x: x[0])]
 
     @staticmethod
@@ -358,7 +636,7 @@ class MemoryStore:
         new = set(rj_tokens(content))
         if not new:
             return None
-        for _, n, _ in self.rj_search(content[:2000], 3):
+        for _, n, _ in self.rj_search(content[:2000], 3, semantic=False):
             old = set(rj_tokens(n.body))
             if len(new & old) / len(new | old) >= DEDUP:
                 return n
@@ -469,11 +747,18 @@ class MemoryStore:
         self.total = 0
         self.rj_sync()
         self.rj_write_index()
+        sem = "non configurée (BM25 seul)"
+        if self.sem:
+            sem = self.sem.rj_describe()
+            if self.sem.embed_model:
+                left = self.rj_sync_vectors(budget=None)
+                sem += f" ; {len(self.notes) - left}/{len(self.notes)} souvenirs vectorisés"
         tags = Counter(t for n in self.notes.values() for t in n.tags)
         top = " ".join(f"#{t}({c})" for t, c in tags.most_common(15))
         return (f"index reconstruit en {(time.perf_counter() - t0) * 1000:.0f} ms : "
                 f"{len(self.notes)} souvenirs, {len(self.post)} termes, {len(tags)} tags\n"
-                f"tags principaux : {top or '-'}\nsommaire : {os.path.join(self.root, INDEX_FILE)}")
+                f"tags principaux : {top or '-'}\nrecherche sémantique : {sem}\n"
+                f"sommaire : {os.path.join(self.root, INDEX_FILE)}")
 
     def rj_recall(self, id=None, query=None, k=3) -> str:
         if id:
@@ -493,7 +778,8 @@ class MemoryStore:
         out = []
         for s, n, q in res:
             tags_s = " ".join("#" + t for t in n.tags)
-            out.append(f"[{n.id}] {n.title}  ({s:.2f}) {tags_s}\n  {self.rj_snippet(n, q)}")
+            score = f"{s:.2f}" if s >= 0.01 or s == 0 else f"{s:.1e}"
+            out.append(f"[{n.id}] {n.title}  ({score}) {tags_s}\n  {self.rj_snippet(n, q)}")
         return "\n".join(out)
 
     def rj_forget(self, id) -> str:
@@ -571,6 +857,18 @@ INSTRUCTIONS = ("zememdb: persistent Markdown memory. Use `search` (several keyw
                 "or extend one, `forget` for obsolete ones, `list`/`index` for an overview.")
 
 
+SEARCH_SEMANTIC = ("Hybrid search: keywords (BM25) fused with meaning (embeddings) and sorted by a "
+                   "reranker; returns ids, titles and snippets. Put the key words and a few synonyms "
+                   "in `query`. Filter by `tags`; an empty query with tags lists tagged memories.")
+
+
+def rj_tools(store: MemoryStore) -> list:
+    """La description de `search` dit au modèle si la recherche comprend le sens."""
+    if not (store.sem and store.sem.embed_model):
+        return TOOLS
+    return [{**t, "description": SEARCH_SEMANTIC} if t["name"] == "search" else t for t in TOOLS]
+
+
 def rj_clamp_int(v, default: int, hi: int) -> int:
     try:
         return max(1, min(hi, int(v)))
@@ -630,7 +928,7 @@ def rj_handle(store: MemoryStore, msg):
     if method == "ping":
         return rj_ok({})
     if method == "tools/list":
-        return rj_ok({"tools": TOOLS})
+        return rj_ok({"tools": rj_tools(store)})
     if method == "tools/call":
         try:
             text, is_err = rj_call_tool(store, p.get("name"), p.get("arguments") or {}), False
@@ -644,7 +942,8 @@ def rj_handle(store: MemoryStore, msg):
 
 def rj_serve(store: MemoryStore):
     """Boucle stdio : un message JSON-RPC par ligne."""
-    print(f"[{NAME}] {len(store.notes)} souvenirs dans {store.root}", file=sys.stderr, flush=True)
+    sem = store.sem.rj_describe() if store.sem else "BM25 seul"
+    rj_log(f"{len(store.notes)} souvenirs dans {store.root} · recherche : {sem}")
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
@@ -669,6 +968,9 @@ def rj_serve(store: MemoryStore):
 def rj_parse_args(argv):
     ap = argparse.ArgumentParser(prog=NAME, description="Mémoire Markdown pour assistants IA (MCP stdio).")
     ap.add_argument("--dir", help=f"dossier des souvenirs (défaut : $ZEMEMDB_DIR ou {DEFAULT_DIR})")
+    ap.add_argument("--zekai", action="store_true",
+                    help="embeddings et reranker de ZeKai (~/.config/zekai/config.toml) ; "
+                         "aussi ZEMEMDB_ZEKAI=1")
     ap.add_argument("--version", action="version", version=f"{NAME} {VERSION}")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("serve", help="serveur MCP stdio (défaut)")
@@ -711,11 +1013,12 @@ def rj_main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     a = rj_parse_args(argv)
-    store = MemoryStore(a.dir or os.environ.get("ZEMEMDB_DIR") or DEFAULT_DIR)
+    zekai = a.zekai or os.environ.get("ZEMEMDB_ZEKAI", "").strip().lower() in ("1", "true", "yes", "on")
+    store = MemoryStore(a.dir or os.environ.get("ZEMEMDB_DIR") or DEFAULT_DIR, rj_load_semantic(zekai))
     if a.cmd in (None, "serve"):
         rj_serve(store)
         return 0
-    args = {k: v for k, v in vars(a).items() if k not in ("cmd", "dir")}
+    args = {k: v for k, v in vars(a).items() if k not in ("cmd", "dir", "zekai")}
     if args.get("content") == "-":          # contenu lu sur l'entrée standard
         args["content"] = sys.stdin.read()
     elif args.get("content"):               # "\n" tapé dans le terminal = saut de ligne
